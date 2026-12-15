@@ -37,6 +37,16 @@ class AnchorCandidate:
     future_synthetic_mask: np.ndarray | None = field(default=None)
     # 起点の月 − サイクル起点(補修)の月。trend_catalogに`cycle_start`が無ければNone。
     months_after_maintenance: int | None = None
+    # 起点が代表する月(月の代表にそろえたcatalog、2026-12)。従来のcatalogではNone(起点日の暦月)。
+    anchor_month: pd.Timestamp | None = None
+
+
+def _anchor_month(row):
+    """catalog行の`anchor_month`(月の代表にそろえたcatalog、2026-12)。列が無い・空ならNone(起点日の暦月)。"""
+    value = row.get("anchor_month") if hasattr(row, "get") else None
+    if value is None or (isinstance(value, float) and np.isnan(value)) or str(value) == "":
+        return None
+    return pd.Timestamp(value).normalize().replace(day=1)
 
 
 def _months_after(anchor_date, start):
@@ -111,9 +121,11 @@ def select_anchors_for_segment(
     selected: list[AnchorCandidate] = []
     for _, row in ordered.iterrows():
         anchor_date = pd.Timestamp(row["measurement_date"])
+        anchor_month = _anchor_month(row)
         current = float(row["current_acc_z_max"])
         current_valid = bool(np.isfinite(current))
-        months_after = _months_after(anchor_date, row.get("cycle_start"))
+        months_after = _months_after(anchor_month if anchor_month is not None else anchor_date,
+                                     row.get("cycle_start"))
         if min_months_after_maintenance is not None:
             if months_after is None:
                 raise ValueError("min_months_after_maintenanceにはtrend_catalogのcycle_start列が必要です。")
@@ -121,7 +133,7 @@ def select_anchors_for_segment(
                 continue
 
         history_values, history_mask, _ = build_history_window(
-            section_history, anchor_date, months=history_months
+            section_history, anchor_date, months=history_months, anchor_month=anchor_month
         )
         valid_history_months = int(np.count_nonzero(history_mask > 0))
 
@@ -159,6 +171,7 @@ def select_anchors_for_segment(
                 valid_future_months=valid_future_months,
                 future_synthetic_mask=future_synthetic_mask,
                 months_after_maintenance=months_after,
+                anchor_month=anchor_month,
             )
         )
     return selected

@@ -141,6 +141,9 @@ def build_raw_split(
             "guide_dataset_ids": json.dumps([str(guide["dataset_id"]) for guide in guides]),
             "guide_model_splits": json.dumps([str(guide["model_split"]) for guide in guides]),
         })
+        if getattr(anchor, "anchor_month", None) is not None:
+            # 月の代表にそろえたcatalog(2026-12)のときだけ足す(従来のデータセットの列は変えない)。
+            metadata_rows[-1]["anchor_month"] = pd.Timestamp(anchor.anchor_month).strftime("%Y-%m-%d")
         arrays["history_values"].append(anchor.history_values)
         arrays["history_masks"].append(anchor.history_mask)
         arrays["guide_values"].append(guide_values)

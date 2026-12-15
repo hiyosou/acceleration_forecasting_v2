@@ -59,6 +59,9 @@ def _search_split_guides(guide_index, split_dir, *, allowed_splits, search_confi
     guide_values_all, guide_masks_all, guide_deltas_all = [], [], []
     similarities_all, retrieval_masks_all, baselines_all, weights_all = [], [], [], []
     guide_counts, guide_trend_id_lists, guide_dataset_id_lists, guide_split_lists = [], [], [], []
+    # ケース1(2026-12、波形コサイン+加速度RMSEのスコア)のときだけ、guideごとのコサインとRMSEも残す。
+    use_rmse_score = waveform_index is not None and getattr(search_config, "history_rmse_weight", None) is not None
+    guide_cosine_lists, guide_rmse_lists = [], []
 
     for position, row in enumerate(metadata.itertuples(index=False)):
         current = float(row.current_acc_z_max)
@@ -83,6 +86,9 @@ def _search_split_guides(guide_index, split_dir, *, allowed_splits, search_confi
         guide_trend_id_lists.append(json.dumps([str(guide["trend_id"]) for guide in guides]))
         guide_dataset_id_lists.append(json.dumps([str(guide["dataset_id"]) for guide in guides]))
         guide_split_lists.append(json.dumps([str(guide["model_split"]) for guide in guides]))
+        if use_rmse_score:
+            guide_cosine_lists.append(json.dumps([guide.get("waveform_cosine") for guide in guides]))
+            guide_rmse_lists.append(json.dumps([guide.get("history_rmse") for guide in guides]))
 
     overrides = {
         "guide_values": np.asarray(guide_values_all, dtype=np.float32),
@@ -94,11 +100,16 @@ def _search_split_guides(guide_index, split_dir, *, allowed_splits, search_confi
         "guide_softmax_weights": np.asarray(weights_all, dtype=np.float32),
     }
     new_metadata = metadata.copy()
-    new_metadata["guide_search_method"] = "history_rmse" if waveform_index is None else "waveform_history_cosine"
+    new_metadata["guide_search_method"] = ("history_rmse" if waveform_index is None
+                                           else "waveform_history_cosine_rmse" if use_rmse_score
+                                           else "waveform_history_cosine")
     new_metadata["guide_count"] = guide_counts
     new_metadata["guide_trend_ids"] = guide_trend_id_lists
     new_metadata["guide_dataset_ids"] = guide_dataset_id_lists
     new_metadata["guide_model_splits"] = guide_split_lists
+    if use_rmse_score:
+        new_metadata["guide_waveform_cosines"] = guide_cosine_lists
+        new_metadata["guide_history_rmses"] = guide_rmse_lists
     return overrides, new_metadata
 
 

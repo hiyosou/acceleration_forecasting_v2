@@ -30,12 +30,18 @@ FEATURE_DIM = 2 * len(D4_LAMBDAS)
 SLOPE_CLIP_PERCENTILES = (0.5, 99.5)
 
 
-def split_cycle_features(metadata, groups) -> np.ndarray:
-    """metadataの各行(予測起点)の特徴(物理値、float32、shape (N, 8))。
+VARIANCE_SKEW_FOR_LOG = 1.0
+
+
+def split_cycle_features(metadata, groups, *, include_variance=False) -> np.ndarray:
+    """metadataの各行(予測起点)の特徴(物理値、float32、shape (N, 8)、include_varianceなら (N, 9))。
 
     計測が1点もない起点は、起点の値(`current_acc_z_max`)だけの1点として扱う(傾き0)。
+    include_variance(ケース2、2026-12): 9列目に、同じサイクル(dataset_id)の起点日までの全計測の
+    加速度の分散(母分散、ddof=0。1点なら0)を足す。起点より後の計測は使わない。
     """
-    features = np.zeros((len(metadata), FEATURE_DIM), dtype=np.float32)
+    dim = FEATURE_DIM + (1 if include_variance else 0)
+    features = np.zeros((len(metadata), dim), dtype=np.float32)
     for index, row in enumerate(metadata.itertuples(index=False)):
         dates, values = groups[str(row.dataset_id)]
         anchor = pd.Timestamp(row.anchor_date).normalize()
@@ -43,7 +49,9 @@ def split_cycle_features(metadata, groups) -> np.ndarray:
         past_dates, past_values = dates[:stop], values[:stop]
         if len(past_values) == 0:
             past_dates, past_values = pd.DatetimeIndex([anchor]), np.array([float(row.current_acc_z_max)])
-        features[index] = d4_features(past_dates, past_values).reshape(-1)
+        features[index, :FEATURE_DIM] = d4_features(past_dates, past_values).reshape(-1)
+        if include_variance:
+            features[index, FEATURE_DIM] = float(np.var(past_values)) if len(past_values) > 1 else 0.0
     return features
 
 
@@ -53,29 +61,57 @@ def fit_cycle_feature_normalization(train_features, condition_normalization) -> 
     水準(偶数番目の列)は物理範囲にクリップして履歴と同じ平均・標準偏差で、傾き(奇数番目の列)は
     学習データの0.5%点〜99.5%点にクリップして履歴と同じ標準偏差で割る(平均は引かない)。
     `low`・`high`でクリップし、`shift`を引いて`scale`で割る。
+    9列目(分散、ケース2)があれば、学習データの歪度が`VARIANCE_SKEW_FOR_LOG`を超えるときは log1p を取り、
+    0.5%点〜99.5%点にクリップして、その平均を引き標準偏差で割る(`transforms`に記録する)。
     """
     train_features = np.asarray(train_features, dtype=np.float64)
-    low, high, shift = [], [], []
+    low, high, shift, scale = [], [], [], []
+    transforms = ["none"] * train_features.shape[1]
     for column in range(train_features.shape[1]):
-        if column % 2 == 0:
+        if column >= FEATURE_DIM:  # 分散(ケース2)
+            raw = train_features[:, column]
+            centered = raw - raw.mean()
+            skew = float((centered ** 3).mean() / max(raw.std() ** 3, 1e-12))
+            transforms[column] = "log1p" if skew > VARIANCE_SKEW_FOR_LOG else "none"
+            values = np.log1p(np.maximum(raw, 0.0)) if transforms[column] == "log1p" else raw
+            lo, hi = np.percentile(values, SLOPE_CLIP_PERCENTILES)
+            clipped = np.clip(values, lo, hi)
+            low.append(float(lo))
+            high.append(float(hi))
+            shift.append(float(clipped.mean()))
+            scale.append(float(max(clipped.std(), 1e-6)))
+        elif column % 2 == 0:
             low.append(float(PHYSICAL_MIN))
             high.append(float(PHYSICAL_MAX))
             shift.append(float(condition_normalization.mean))
+            scale.append(float(condition_normalization.std))
         else:
             lo, hi = np.percentile(train_features[:, column], SLOPE_CLIP_PERCENTILES)
             low.append(float(lo))
             high.append(float(hi))
             shift.append(0.0)
-    return {"low": low, "high": high, "shift": shift, "scale": [float(condition_normalization.std)] * len(low),
-            "lambdas": list(D4_LAMBDAS), "source": "model_train_cycle_features"}
+            scale.append(float(condition_normalization.std))
+    normalization = {"low": low, "high": high, "shift": shift, "scale": scale,
+                     "lambdas": list(D4_LAMBDAS), "source": "model_train_cycle_features"}
+    if train_features.shape[1] > FEATURE_DIM:
+        normalization["transforms"] = transforms
+        normalization["extra_columns"] = ["cycle_variance"]
+    return normalization
 
 
 def normalize_cycle_features(features, normalization) -> np.ndarray:
-    clipped = np.clip(np.asarray(features, dtype=np.float64), normalization["low"], normalization["high"])
+    features = np.asarray(features, dtype=np.float64)
+    transforms = normalization.get("transforms")
+    if transforms is not None and "log1p" in transforms:
+        features = features.copy()
+        columns = [column for column, kind in enumerate(transforms) if kind == "log1p"]
+        features[..., columns] = np.log1p(np.maximum(features[..., columns], 0.0))
+    clipped = np.clip(features, normalization["low"], normalization["high"])
     return ((clipped - np.asarray(normalization["shift"])) / np.asarray(normalization["scale"])).astype(np.float32)
 
 
-def add_cycle_features(source_dir, output_dir, trend_catalog_path, *, normalization_from=None) -> dict:
+def add_cycle_features(source_dir, output_dir, trend_catalog_path, *, normalization_from=None,
+                       include_variance=False) -> dict:
     """`source_dir`のデータセットを`output_dir`にコピーし、存在する各splitに`cycle_features.npy`を足す。
 
     Args:
@@ -90,7 +126,8 @@ def add_cycle_features(source_dir, output_dir, trend_catalog_path, *, normalizat
     splits = [split for split in SPLITS if (output_dir / split / "metadata.csv").is_file()]
     groups = _catalog_groups(trend_catalog_path)
     features = {split: split_cycle_features(
-        pd.read_csv(output_dir / split / "metadata.csv", encoding="utf-8-sig"), groups) for split in splits}
+        pd.read_csv(output_dir / split / "metadata.csv", encoding="utf-8-sig"), groups,
+        include_variance=include_variance) for split in splits}
     if normalization_from is not None:
         normalization = json.loads((Path(normalization_from) / NORMALIZATION_FILE).read_text(encoding="utf-8"))
     elif "model_train" in features:
@@ -100,15 +137,21 @@ def add_cycle_features(source_dir, output_dir, trend_catalog_path, *, normalizat
         raise ValueError("model_trainが無いデータセットでは normalization_from が必要です。")
     (output_dir / NORMALIZATION_FILE).write_text(json.dumps(normalization, ensure_ascii=False, indent=2),
                                                  encoding="utf-8")
-    summary = {"lambdas": list(D4_LAMBDAS), "splits": {}}
+    if len(normalization["low"]) != next(iter(features.values())).shape[1]:
+        raise ValueError("正規化の列数と特徴の列数が一致しません(include_variance の有無を確認してください)。")
+    summary = {"lambdas": list(D4_LAMBDAS), "include_variance": bool(include_variance), "splits": {}}
     low, high = np.array(normalization["low"]), np.array(normalization["high"])
     for split, values in features.items():
         np.save(output_dir / split / f"{CYCLE_FEATURE_NAME}.npy", values)
+        transformed = values.astype(np.float64)
+        for column, kind in enumerate(normalization.get("transforms") or []):
+            if kind == "log1p":
+                transformed[:, column] = np.log1p(np.maximum(transformed[:, column], 0.0))
         summary["splits"][split] = {
             "records": int(len(values)),
             "physical_percentiles_0_1_50_99_100": np.percentile(values, [0, 1, 50, 99, 100], axis=0).round(4).tolist(),
             "normalized_abs_max": float(np.abs(normalize_cycle_features(values, normalization)).max()),
-            "clipped_fraction": float(np.mean((values < low) | (values > high))),
+            "clipped_fraction": float(np.mean((transformed < low) | (transformed > high))),
         }
     (output_dir / SUMMARY_FILE).write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
     return summary

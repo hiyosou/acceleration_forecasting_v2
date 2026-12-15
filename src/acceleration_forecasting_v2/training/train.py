@@ -117,6 +117,22 @@ def validation_loss(process, loader, device, seed=42, prepare=None, compute_real
     return result
 
 
+def _parameter_groups(model, weight_decay, decay_norm_bias=True):
+    """AdamWに渡すパラメータ。decay_norm_bias=Falseなら、1次元以下(bias・正規化層の係数)はweight decayを0にする。"""
+    if decay_norm_bias:
+        return list(model.parameters())
+    return [
+        {"params": [p for p in model.parameters() if p.ndim > 1], "weight_decay": weight_decay},
+        {"params": [p for p in model.parameters() if p.ndim <= 1], "weight_decay": 0.0},
+    ]
+
+
+def _weight_norm(model):
+    """2次元以上の重みのL2ノルム(weight decayが効いているかの確認用)。"""
+    with torch.no_grad():
+        return float(sum(p.detach().float().square().sum() for p in model.parameters() if p.ndim > 1).sqrt())
+
+
 def train(dataset_dir, output_dir, *, device=None, epochs=200, batch_size=128,
           accumulation_steps=2, learning_rate=1e-4, weight_decay=1e-4,
           dropout=0.1, patience=20, min_delta=1e-4, ema_decay=0.999,
@@ -124,7 +140,8 @@ def train(dataset_dir, output_dir, *, device=None, epochs=200, batch_size=128,
           diffusion_steps=1000, self_target_loss_weight=0.0, guide_mix_probability_zero=None,
           target_mode="absolute", cycle_features=False, secondary_validation_split=None,
           slope_loss_weight=0.0, synthetic_month_weight=1.0, line_channels=0, reference_source="guides",
-          base_channels=64, delta_aux_weight=0.0):
+          base_channels=64, delta_aux_weight=0.0, decay_norm_bias=True,
+          blocks_per_stage=2, condition_dim=256, attention_heads=8):
     """RMAを学習する。dataset_dirは`write_dataset`が書き出したディレクトリ。
 
     line_channels / reference_source / base_channels / delta_aux_weight: モデル構造の比較(2026-11)。
@@ -132,6 +149,12 @@ def train(dataset_dir, output_dir, *, device=None, epochs=200, batch_size=128,
         reference_source: "guides"(既定)/"condition_tokens"(履歴とD4の直線をトークンにしたattention)/"none"(attentionなし)。
         base_channels: U-Netの基本チャンネル数(既定64)。delta_aux_weight>0: 条件エンコーダから変化量Δを予測する補助損失の重み。
         すべて既定値のときは従来と同一で、model_configにキーも足さない。
+
+    blocks_per_stage / condition_dim / attention_heads: モデルの大きさ(2026-12)。U-Netの5つの段それぞれのブロック数、
+        条件ベクトルの次元、attentionのヘッド数(1ヘッド8次元)。既定値なら従来と同一で、model_configにキーも足さない。
+
+    decay_norm_bias: Falseにすると、weight decayを2次元以上の重みだけにかけ、biasと正規化層の係数(1次元以下)には
+        かけない。True(既定)なら従来どおり全パラメータにかける。
 
     synthetic_month_weight: 学習損失での、忘却因子Dで延長した合成月(`target_synthetic_mask`)の月ごとの重み
         (2026-11、実測月の精度を上げる試み)。1.0(既定)なら従来と同一。検証損失・best選定は常に従来どおり
@@ -249,6 +272,15 @@ def train(dataset_dir, output_dir, *, device=None, epochs=200, batch_size=128,
         model_config["reference_source"] = reference_source
     if base_channels != 64:
         model_config["base_channels"] = base_channels
+    blocks_per_stage, condition_dim, attention_heads = int(blocks_per_stage), int(condition_dim), int(attention_heads)
+    if attention_heads <= 0:
+        raise ValueError("attention_heads must be positive")
+    if blocks_per_stage != 2:
+        model_config["blocks_per_stage"] = blocks_per_stage
+    if condition_dim != 256:
+        model_config["condition_dim"] = condition_dim
+    if attention_heads != 8:
+        model_config["attention_heads"] = attention_heads
     if delta_aux_weight > 0:
         model_config["delta_aux_weight"] = delta_aux_weight
     # 履歴の長さはデータセットの配列の形から決める(拡張ウィンドウの18か月など、2026-11)。
@@ -280,10 +312,13 @@ def train(dataset_dir, output_dir, *, device=None, epochs=200, batch_size=128,
     use_prepare = mixing or residual is not None
     model = ReferenceModulatedUNetV2(dropout, history_months=history_months, cycle_feature_dim=cycle_feature_dim,
                                      line_channels=line_channels, reference_source=reference_source,
-                                     base_channels=base_channels, delta_head=delta_aux_weight > 0).to(device)
+                                     base_channels=base_channels, block_counts=(blocks_per_stage,) * 5,
+                                     condition_dim=condition_dim, attention_heads=attention_heads,
+                                     delta_head=delta_aux_weight > 0).to(device)
     process = DiffusionProcess(model, diffusion_steps, prediction_type=prediction_type).to(device)
     ema = EMA(model, ema_decay)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=learning_rate, weight_decay=weight_decay)
+    optimizer = torch.optim.AdamW(_parameter_groups(model, weight_decay, decay_norm_bias),
+                                  lr=learning_rate, weight_decay=weight_decay)
     scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lambda epoch: _learning_rate_factor(epoch, epochs))
     loss_fn = SegmentWeightedMaskedLoss()
     use_cuda = device.type == "cuda"
@@ -398,6 +433,7 @@ def train(dataset_dir, output_dir, *, device=None, epochs=200, batch_size=128,
             "epoch": epoch + 1, "train_loss": train_loss, "validation_loss": validation["loss"],
             "validation_record_loss": validation["record_loss"], "best_validation_loss": best,
             "learning_rate": optimizer.param_groups[0]["lr"], "elapsed_seconds": time.perf_counter() - started,
+            "weight_norm": _weight_norm(model),
         })
         if "real_loss" in validation:
             history[-1]["validation_loss_real_months"] = validation["real_loss"]
@@ -437,6 +473,8 @@ def train(dataset_dir, output_dir, *, device=None, epochs=200, batch_size=128,
         "epochs_completed": len(history), "best_validation_loss": best, "model_config": model_config,
         "parameter_count": sum(parameter.numel() for parameter in model.parameters()), "seed": int(seed),
         "training_elapsed_seconds": time.perf_counter() - started,
+        "optimizer": {"learning_rate": float(learning_rate), "weight_decay": float(weight_decay),
+                      "decay_norm_bias": bool(decay_norm_bias)},
     }
     if secondary:
         resolved["best_epoch"] = best_epoch

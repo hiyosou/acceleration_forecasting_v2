@@ -147,6 +147,8 @@ def apply_extensions_to_catalog(catalog: pd.DataFrame, cycles: pd.DataFrame, ext
               for row in extensions.itertuples(index=False)}
     starts = dict(zip(cycles["dataset_id"].astype(str), cycles["cycle_start"]))
     out = catalog.copy()
+    # 月の代表にそろえたcatalog(`anchor_month`列、2026-12)では、正解の1か月目は「起点が代表する月」の翌月。
+    has_anchor_month = "anchor_month" in out.columns
     new_values, new_masks, new_dates, synthetic_masks = [], [], [], []
     for row in out.itertuples(index=False):
         dataset_id = str(row.dataset_id)
@@ -155,7 +157,10 @@ def apply_extensions_to_catalog(catalog: pd.DataFrame, cycles: pd.DataFrame, ext
             raise ValueError(f"trend_id={row.trend_id} の future_* の長さが {forecast_months} ではありません。")
         dates = dates if len(dates) == forecast_months else [None] * forecast_months
         synthetic = [0] * forecast_months
-        first = month_index(row.measurement_date) + 1
+        anchor_month = getattr(row, "anchor_month", None) if has_anchor_month else None
+        if anchor_month is None or (isinstance(anchor_month, float) and np.isnan(anchor_month)) or anchor_month == "":
+            anchor_month = row.measurement_date
+        first = month_index(anchor_month) + 1
         for offset in range(forecast_months):
             if mask[offset]:
                 continue

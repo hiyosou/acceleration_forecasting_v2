@@ -58,6 +58,13 @@ def _parser():
     p.add_argument("--horizon-months", type=int, default=24)
     p.add_argument("--min-span-months", type=int, default=6)
 
+    p = commands.add_parser("align-monthly",
+                            help="起点も月の代表にそろえたtrend_catalogと検索DBを別ディレクトリに作る(2026-12、案A)")
+    p.add_argument("--artifact-dir", required=True, help="計測日ごとのtrend_catalog.csvを持つretrieval成果物(変更しない)")
+    p.add_argument("--extended-dir", required=True, help="extend-trendsの出力(cycles.csv・cycle_extensions.csv・DB)")
+    p.add_argument("--output-dir", required=True)
+    p.add_argument("--search-days", type=int, default=15)
+
     p = commands.add_parser("prepare", help="3splitの学習用データセットを構築")
     p.add_argument("--artifact-dir", required=True)
     p.add_argument("--output-dir", required=True)
@@ -100,6 +107,11 @@ def _parser():
     p.add_argument("--epochs", type=int, default=200)
     p.add_argument("--batch-size", type=int, default=128)
     p.add_argument("--patience", type=int, default=20)
+    p.add_argument("--learning-rate", type=float, default=1e-4, help="AdamWの学習率の最大値(既定1e-4)")
+    p.add_argument("--dropout", type=float, default=0.1, help="U-Netのdropout(既定0.1)")
+    p.add_argument("--weight-decay", type=float, default=1e-4, help="AdamWのweight decay(既定1e-4)")
+    p.add_argument("--no-decay-norm-bias", action="store_true",
+                   help="weight decayをbiasと正規化層の係数にかけない(未指定なら従来どおり全パラメータにかける)")
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--device")
     p.add_argument("--no-resume", action="store_true")
@@ -124,6 +136,9 @@ def _parser():
     p.add_argument("--reference-source", choices=("guides", "condition_tokens", "none"), default="guides",
                    help="条件の参照方式。condition_tokens: 履歴とD4の直線をトークンにしたattention、none: attentionなし(既定guides)")
     p.add_argument("--base-channels", type=int, default=64, help="U-Netの基本チャンネル数(既定64)")
+    p.add_argument("--blocks-per-stage", type=int, default=2, help="U-Netの5つの段それぞれのブロック数(既定2)")
+    p.add_argument("--condition-dim", type=int, default=256, help="条件ベクトル(履歴+時刻)の次元、偶数(既定256)")
+    p.add_argument("--attention-heads", type=int, default=8, help="attentionのヘッド数(1ヘッド8次元、既定8)")
     p.add_argument("--delta-aux-weight", type=float, default=0.0,
                    help="0より大きいと、条件エンコーダから変化量Δを予測する補助損失をこの重みで足す(既定0.0で従来と同一)")
     p.add_argument("--secondary-validation-split",
@@ -169,6 +184,8 @@ def _parser():
                    help="--same-cycle-age で上位3件がそろわないとき、経過月数の差がこの月数以内まで広げて補う")
     p.add_argument("--max-months-after-maintenance", type=int,
                    help="ガイドの将来のうち、候補の補修から数えてこの月数を超える月を欠測にする")
+    p.add_argument("--history-rmse-weight", type=float,
+                   help="指定するとスコアを z(波形コサイン) − W × z(窓の加速度RMSE) にする(ケース1、2026-12)")
     p.add_argument("--device")
 
     p = commands.add_parser("evaluate-guide-value",
@@ -187,6 +204,8 @@ def _parser():
     p.add_argument("--output-dir", required=True)
     p.add_argument("--trend-catalog-path", required=True, help="全計測を持つ(合成値を含まない)trend_catalog.csv")
     p.add_argument("--normalization-from", help="別のデータセットの cycle_feature_normalization.json を使う場合のそのディレクトリ")
+    p.add_argument("--include-variance", action="store_true",
+                   help="9列目に、起点日までの同じサイクルの全計測の加速度の分散を足す(ケース2、2026-12)")
 
     p = commands.add_parser("subsample-flat",
                             help="データセットをコピーし、model_trainと検証(b用の model_validation_flatcut)の横ばいの件を減らす")
@@ -353,6 +372,10 @@ def main(argv=None) -> int:
         result = build_extended_artifacts(args.artifact_dir, args.output_dir, trend_dir=args.trend_dir or DEFAULT_TREND_DIR,
                                           seed=args.seed, horizon_months=args.horizon_months,
                                           min_span_months=args.min_span_months)
+    elif args.command == "align-monthly":
+        from acceleration_forecasting_v2.datasets.monthly_alignment import build_aligned_artifacts
+        result = build_aligned_artifacts(args.artifact_dir, args.extended_dir, args.output_dir,
+                                         search_days=args.search_days)
     elif args.command == "prepare":
         from acceleration_forecasting_v2.datasets.prepare import prepare_datasets
         result = prepare_datasets(args.artifact_dir, args.output_dir, device=args.device,
@@ -390,7 +413,11 @@ def main(argv=None) -> int:
                        slope_loss_weight=args.slope_loss_weight,
                        synthetic_month_weight=args.synthetic_month_weight, line_channels=args.line_channels,
                        reference_source=args.reference_source, base_channels=args.base_channels,
-                       delta_aux_weight=args.delta_aux_weight)
+                       blocks_per_stage=args.blocks_per_stage, condition_dim=args.condition_dim,
+                       attention_heads=args.attention_heads,
+                       delta_aux_weight=args.delta_aux_weight, learning_rate=args.learning_rate,
+                       dropout=args.dropout, weight_decay=args.weight_decay,
+                       decay_norm_bias=not args.no_decay_norm_bias)
     elif args.command == "finetune-energy":
         from acceleration_forecasting_v2.training.energy import finetune_energy
         result = finetune_energy(args.dataset_dir, args.output_dir, init_checkpoint=args.init_checkpoint,
@@ -405,7 +432,8 @@ def main(argv=None) -> int:
         from acceleration_forecasting_v2.retrieval.search import SearchConfig
         config = SearchConfig(same_cycle_age=args.same_cycle_age,
                               cycle_age_fallback_months=args.cycle_age_fallback_months,
-                              max_months_after_maintenance=args.max_months_after_maintenance)
+                              max_months_after_maintenance=args.max_months_after_maintenance,
+                              history_rmse_weight=args.history_rmse_weight)
         result = build_history_search_dataset(
             args.source_dir, args.artifact_dir, args.output_dir, splits_to_rebuild=tuple(args.splits or SPLITS),
             search_config=config, search_method=args.search_method, device=args.device,
@@ -422,7 +450,8 @@ def main(argv=None) -> int:
     elif args.command == "add-cycle-features":
         from acceleration_forecasting_v2.datasets.cycle_features import add_cycle_features
         result = add_cycle_features(args.source_dir, args.output_dir, args.trend_catalog_path,
-                                    normalization_from=args.normalization_from)
+                                    normalization_from=args.normalization_from,
+                                    include_variance=args.include_variance)
     elif args.command == "subsample-flat":
         from acceleration_forecasting_v2.datasets.flat_subsample import subsample_flat
         result = subsample_flat(args.source_dir, args.output_dir, args.keep_ratio, seed=args.seed,

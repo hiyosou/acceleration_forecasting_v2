@@ -40,6 +40,9 @@ def load_process(checkpoint_path, device, *, use_ema=True):
                                      line_channels=config.get("line_channels", 0),
                                      reference_source=config.get("reference_source", "guides"),
                                      base_channels=config.get("base_channels", 64),
+                                     block_counts=(config.get("blocks_per_stage", 2),) * 5,
+                                     condition_dim=config.get("condition_dim", 256),
+                                     attention_heads=config.get("attention_heads", 8),
                                      delta_head=config.get("delta_aux_weight", 0.0) > 0).to(device)
     model.load_state_dict(state_dict)
     model.eval()

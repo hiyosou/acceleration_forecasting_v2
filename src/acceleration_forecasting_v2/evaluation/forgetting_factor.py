@@ -79,9 +79,13 @@ def forgetting_factor_lines(dates, values, grid, lambdas=DEFAULT_LAMBDAS):
     return np.stack([forgetting_factor_line(dates, values, grid, lam) for lam in lambdas])
 
 
-def forecast_grid(anchor_date, months=12):
-    """予測月の読み取り日(起点の翌月から各月1日)。正解の計測日を選ぶ基準日と同じ。"""
-    first = pd.Timestamp(anchor_date).normalize().replace(day=1) + pd.DateOffset(months=1)
+def forecast_grid(anchor_date, months=12, *, anchor_month=None):
+    """予測月の読み取り日(起点の翌月から各月1日)。正解の計測日を選ぶ基準日と同じ。
+
+    anchor_month: 起点が代表する月(月の代表にそろえたデータセット、2026-12)。Noneなら起点日の暦月。
+    """
+    base = anchor_date if anchor_month is None or pd.isna(anchor_month) or anchor_month == "" else anchor_month
+    first = pd.Timestamp(base).normalize().replace(day=1) + pd.DateOffset(months=1)
     return pd.DatetimeIndex([first + pd.DateOffset(months=offset) for offset in range(months)])
 
 
@@ -106,7 +110,9 @@ def predict_forgetting_factor(dataset_dir, trend_catalog_path, output_dir, *, sp
     for index, row in enumerate(metadata.itertuples(index=False)):
         measurements = cycle_measurements(groups[str(row.dataset_id)], row.dataset_id, row.anchor_date)
         samples[index] = forgetting_factor_lines(measurements["measurement_date"], measurements["value"],
-                                                 forecast_grid(row.anchor_date, months), lambdas)
+                                                 forecast_grid(row.anchor_date, months,
+                                                               anchor_month=getattr(row, "anchor_month", None)),
+                                                 lambdas)
         input_counts[index] = len(measurements)
 
     median = np.median(samples, axis=1)

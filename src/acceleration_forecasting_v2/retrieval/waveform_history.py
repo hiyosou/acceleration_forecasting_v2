@@ -46,36 +46,52 @@ def trend_embeddings(trend_ids, embeddings):
     return unique, _normalize_rows(sums)
 
 
-def history_trend_windows(trend_catalog, *, months=HISTORY_MONTHS):
+def _anchor_months(trend_catalog) -> pd.Series:
+    """各記録の起点の月(その月の1日)。`anchor_month`列(月の代表にそろえたcatalog、2026-12)があればそれ、
+    無い・空なら計測日の暦月(従来)。"""
+    calendar = pd.to_datetime(trend_catalog["measurement_date"]).dt.to_period("M").dt.to_timestamp()
+    if "anchor_month" not in trend_catalog.columns:
+        return calendar
+    aligned = pd.to_datetime(trend_catalog["anchor_month"], errors="coerce")
+    return aligned.where(aligned.notna(), calendar)
+
+
+def history_trend_windows(trend_catalog, *, months=HISTORY_MONTHS, return_values=False):
     """各記録の6か月履歴に使う記録のtrend_id(古い月→今月、欠測は"")。
 
     `trend_catalog`は`trend_id, dataset_id, measurement_date, current_acc_z_max`を持つ。
-    同じdataset_id・同じ計測日の記録は1件(trend_catalogの一意性)。
+    同じdataset_id・同じ計測日の記録は1件(trend_catalogの一意性)。`anchor_month`列があれば、
+    窓は起点が代表する月から数える(2026-12)。
+    return_values: Trueなら (windows, values) を返す。valuesは trend_id → 窓の各月の加速度(欠測NaN、
+        float32 (months,))で、窓のtrend_idと同じ計測の値(ケース1の加速度RMSE用、2026-12)。
     """
     frame = trend_catalog[["trend_id", "dataset_id", "measurement_date", "current_acc_z_max"]].copy()
     frame["trend_id"] = frame["trend_id"].astype(str)
     frame["measurement_date"] = pd.to_datetime(frame["measurement_date"])
+    frame["anchor_month"] = _anchor_months(trend_catalog).to_numpy()
     frame = frame.rename(columns={"current_acc_z_max": "acc_z_max"})
-    windows = {}
+    windows, values = {}, {}
     for _, group in frame.groupby("dataset_id", sort=False):
         group = group.sort_values("measurement_date", kind="mergesort")
         by_date = dict(zip(group["measurement_date"].dt.strftime("%Y-%m-%d"), group["trend_id"]))
-        for trend_id, anchor in zip(group["trend_id"], group["measurement_date"]):
-            _, mask, dates = build_history_window(group, anchor, months=months)
+        for trend_id, anchor, month in zip(group["trend_id"], group["measurement_date"], group["anchor_month"]):
+            window_values, mask, dates = build_history_window(group, anchor, months=months, anchor_month=month)
             windows[trend_id] = [by_date.get(str(date), "") if mask[k] > 0 else "" for k, date in enumerate(dates)]
-    return windows
+            values[trend_id] = np.where(mask > 0, window_values, np.nan).astype(np.float32)
+    return (windows, values) if return_values else windows
 
 
 def trend_cycle_ages(trend_catalog) -> dict:
     """各記録の「補修(サイクル起点`cycle_start`)からの経過月数」(暦月の差、起点の月=0)。
 
     `datasets.anchors._months_after`と同じ定義。`cycle_start`列が無い、または空の記録は含めない。
+    `anchor_month`列があれば起点が代表する月で数える(2026-12)。
     """
     if "cycle_start" not in trend_catalog.columns:
         return {}
     frame = trend_catalog[["trend_id", "measurement_date", "cycle_start"]].copy()
     start = pd.to_datetime(frame["cycle_start"], errors="coerce")
-    date = pd.to_datetime(frame["measurement_date"])
+    date = _anchor_months(trend_catalog)
     age = (date.dt.year - start.dt.year) * 12 + date.dt.month - start.dt.month
     frame = frame.assign(age=age).dropna(subset=["age"])
     return dict(zip(frame["trend_id"].astype(str), frame["age"].astype(int)))
@@ -95,12 +111,15 @@ class WaveformHistoryIndex:
             keep = ~np.isin(extra_ids, ids)
             ids, embeddings = np.concatenate([ids, extra_ids[keep]]), np.concatenate([embeddings, extra[keep]])
         lookup = {trend_id: position for position, trend_id in enumerate(ids)}
-        windows = history_trend_windows(trend_catalog, months=months)
+        windows, acc_values = history_trend_windows(trend_catalog, months=months, return_values=True)
         self.window_lookup = {}
         window_values = np.zeros((len(windows), months, embeddings.shape[1]), dtype=np.float32)
         window_masks = np.zeros((len(windows), months), dtype=bool)
+        # 窓の各月の加速度(欠測NaN)。ケース1(`SearchConfig.history_rmse_weight`)の加速度RMSEに使う。
+        self.window_acc = np.full((len(windows), months), np.nan, dtype=np.float32)
         for row, (trend_id, members) in enumerate(windows.items()):
             self.window_lookup[trend_id] = row
+            self.window_acc[row] = acc_values[trend_id]
             for k, member in enumerate(members):
                 position = lookup.get(member)
                 if position is not None:
@@ -172,13 +191,55 @@ class WaveformHistoryIndex:
         if not enough.any():
             return []
         indices, similarity = indices[enough], similarity[enough]
+        details = None
+        if config.history_rmse_weight is not None:
+            indices, similarity, details = self.combined_scores(
+                query_trend_id, indices, similarity, weight=config.history_rmse_weight,
+                min_overlap=config.min_history_overlap_months)
+            if not len(indices):
+                return []
         if not config.same_cycle_age:
             guides = index._select(indices, similarity, near, distance, query_current, config)
         else:
             guides = self._select_same_age(query_trend_id, indices, similarity, near, distance, query_current, config)
         if cap is not None:
             guides = [self._cap_guide_future(guide, cap) for guide in guides]
+        if details is not None:
+            for guide in guides:
+                cosine, rmse = details[int(self.window_lookup[str(guide["trend_id"])])]
+                guide["waveform_cosine"], guide["history_rmse"] = cosine, rmse
         return guides
+
+    def combined_scores(self, query_trend_id, indices, cosine, *, weight, min_overlap):
+        """ケース1(2026-12): score = z(波形コサイン) − weight × z(過去の加速度のRMSE)。
+
+        RMSEは窓の月のうち問い合わせと候補の両方に加速度がある月だけで計算し、重なりが`min_overlap`か月
+        未満の候補は外す。zはこの問い合わせの候補全体(記録単位、同じ記録の複数走行は1回と数える)の平均・
+        標準偏差で標準化し、標準偏差が0ならその項は0とする。
+
+        Returns:
+            (indices, score, details)。detailsは窓の行 → (コサイン, RMSE)。
+        """
+        query_acc = self.window_acc[self.window_lookup[str(query_trend_id)]]
+        rows = self.candidate_rows[indices]
+        candidate_acc = self.window_acc[rows]
+        both = np.isfinite(candidate_acc) & np.isfinite(query_acc)[None, :]
+        overlap = both.sum(axis=1)
+        keep = overlap >= int(min_overlap)
+        indices, rows, cosine = indices[keep], rows[keep], np.asarray(cosine, dtype=np.float64)[keep]
+        if not len(indices):
+            return indices, cosine, {}
+        squared = np.where(both[keep], (candidate_acc[keep] - query_acc[None, :]) ** 2, 0.0)
+        rmse = np.sqrt(squared.sum(axis=1) / overlap[keep])
+        _, first = np.unique(rows, return_index=True)  # 統計は記録(窓)単位で取る
+
+        def standardize(values):
+            mean, std = values[first].mean(), values[first].std()
+            return np.zeros_like(values) if not np.isfinite(std) or std <= 1e-12 else (values - mean) / std
+
+        score = standardize(cosine) - float(weight) * standardize(rmse)
+        details = {int(row): (float(c), float(r)) for row, c, r in zip(rows, cosine, rmse)}
+        return indices, score, details
 
     def _select_same_age(self, query_trend_id, indices, similarity, near, distance, query_current, config):
         """経過月数が問い合わせと同じ候補から上位を選び、足りなければ差が`cycle_age_fallback_months`以内の候補で補う。"""

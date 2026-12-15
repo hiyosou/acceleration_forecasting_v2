@@ -77,7 +77,7 @@ def load_segment_measurement_history(trend_catalog: pd.DataFrame, direction, bin
     segment = trend_catalog.loc[
         (trend_catalog["direction"] == direction)
         & (trend_catalog["bin_start_m"].astype(float) == float(bin_start_m))
-    ][["trend_id", "measurement_date", "current_acc_z_max"]].copy()
+    ][["trend_id", "dataset_id", "measurement_date", "current_acc_z_max"]].copy()
     segment["measurement_date"] = pd.to_datetime(segment["measurement_date"], errors="coerce")
 
     velocity = pd.DataFrame(columns=["trend_id", "velocity"])
@@ -277,8 +277,11 @@ def _new_record_figure(measurement_history, *, measurement_alpha=None):
 
 
 def _finish_record_figure(fig, ax, output_path, *, title, anchor, forecast_start, maintenance_events,
-                          plot_start, plot_end, y_bounds, dpi):
-    """施工線(+種別の文字)・予測起点・予測開始・軸・凡例を描き、透明背景のPNGで保存する。"""
+                          plot_start, plot_end, y_bounds, dpi, x_range=None):
+    """施工線(+種別の文字)・予測起点・予測開始・軸・凡例を描き、透明背景のPNGで保存する。
+    x_range: (始め, 終わり) を渡すと横軸をその範囲に固定する(既定 None は自動、従来どおり)。"""
+    if x_range is not None:
+        ax.set_xlim(*x_range)
     first_maintenance = True
     for event in maintenance_events:
         date = event["date"]
@@ -332,7 +335,8 @@ def plot_prediction_record(output_path, *, trend_id, dataset_id, direction, bin_
                             forecast_dates, guide_values, guide_masks, target_values, target_masks,
                             samples, maintenance_events, bin_width=0.1,
                             y_bounds=(PHYSICAL_MIN, PHYSICAL_MAX), dpi=150, measurement_history=None,
-                            show_target=True, measurement_alpha=None, title_suffix=None, maintenance_from=None):
+                            show_target=True, measurement_alpha=None, title_suffix=None, maintenance_from=None,
+                            x_range=None):
     """1枚のmatplotlib図を組み立てて保存する。
 
     measurement_history: `load_segment_measurement_history`が返す形のDataFrame(省略時は
@@ -380,7 +384,8 @@ def plot_prediction_record(output_path, *, trend_id, dataset_id, direction, bin_
         title=_record_title(direction, bin_start_m, bin_end_m, anchor, trend_id, title_suffix,
                             forecast_start=forecast_dates[0] if title_suffix else None),
         anchor=anchor, forecast_start=forecast_dates[0], maintenance_events=maintenance_events,
-        plot_start=plot_start, plot_end=forecast_dates.max(), y_bounds=y_bounds, dpi=dpi,
+        plot_start=plot_start, plot_end=forecast_dates.max() if x_range is None else x_range[1], y_bounds=y_bounds,
+        dpi=dpi, x_range=x_range,
     )
 
 
@@ -388,7 +393,7 @@ def plot_forgetting_factor_record(output_path, *, trend_id, direction, bin_start
                                   current_value, input_dates, input_values, forecast_dates, lambdas,
                                   maintenance_events, measurement_history=None, maintenance_from=None,
                                   y_bounds=(PHYSICAL_MIN, PHYSICAL_MAX), dpi=150, measurement_alpha=1.0,
-                                  color="tab:purple"):
+                                  color="tab:purple", x_range=None):
     """忘却因子付き線形近似(`evaluation/forgetting_factor.py`)の図を、拡散モデルの図と同じ書式で保存する。
 
     入力に使った全計測を紫の丸で囲み、λごとの直線の最小〜最大を入力期間の最初から予測期間の
@@ -417,7 +422,8 @@ def plot_forgetting_factor_record(output_path, *, trend_id, direction, bin_start
         title=_record_title(direction, bin_start_m, bin_end_m, anchor, trend_id, "忘却因子",
                             forecast_start=forecast_dates[0]),
         anchor=anchor, forecast_start=forecast_dates[0], maintenance_events=maintenance_events,
-        plot_start=plot_start, plot_end=forecast_dates.max(), y_bounds=y_bounds, dpi=dpi,
+        plot_start=plot_start, plot_end=forecast_dates.max() if x_range is None else x_range[1], y_bounds=y_bounds,
+        dpi=dpi, x_range=x_range,
     )
 
 
@@ -728,11 +734,21 @@ def plot_prediction_batch(dataset_dir, artifact_dir, output_dir, methods: dict, 
 
 
 def plot_prediction_pair(dataset_dir, prediction_dir, artifact_dir, output_dir, *, trend_ids, split="inference",
-                         model_label="拡散モデル", lambdas=None, bin_width=0.1, dpi=150, file_suffix="") -> dict:
+                         model_label="拡散モデル", lambdas=None, bin_width=0.1, dpi=150, file_suffix="",
+                         record_scope=False, selected_dates_catalog_path=None) -> dict:
     """指定レコードごとに、拡散モデルの予測図と忘却因子付き線形近似の図を別々に書き出す(2026-10-22)。
 
     file_suffix: ファイル名の末尾に足す文字列(`diffusion{suffix}.png`・`forgetting{suffix}.png`)。複数のモデルの図を
         同じフォルダに並べるときに使う。既定の空文字なら従来のファイル名。
+    record_scope: True なら、その予測の件の範囲だけを描く(2026-12-07ユーザー指定)。既定 False は従来どおり。
+        - 表示期間: 拡散モデルの図は入力の履歴の最初の計測から、予測期間の最後の月の1日+15日まで
+          (正解は各月1日の±15日から選ぶため)。忘却因子の図は始まりを入力(サイクルの最初の計測)にする。
+        - 背景の全実測値: この件のサイクル(dataset_id)の計測で、表示期間の中のものだけ。サイクルは次の補修
+          (ダミーの区切りを含む)の前で終わるので、補修後の計測は描かない。合成の月の値も描かない。
+        - 予測の帯・忘却因子の帯は補修後の月も含めて描く。それ以外の要素は変えない。
+    selected_dates_catalog_path: 予測月の計測日(`selected_dates`)をこのcatalogから読む(月の代表にそろえた
+        `retrieval_aligned_ff24/trend_catalog.csv`、2026-12)。metadataに`anchor_month`があれば、履歴と予測月は
+        起点が代表する月から数える。既定はどちらも従来どおり。
 
     ユーザーとの取り決め: 拡散モデルの推論結果を示すときは、同じレコードの忘却因子の予測も
     別の図で並べる。どちらの図も`plot_prediction`と同じ書式(透明背景・施工線・予測起点/開始)で、
@@ -757,6 +773,9 @@ def plot_prediction_pair(dataset_dir, prediction_dir, artifact_dir, output_dir, 
     target_masks = np.load(split_dir / "target_masks.npy")
     history_length = int(np.load(split_dir / "history_values.npy", mmap_mode="r").shape[1])
     trend_catalog = pd.read_csv(artifact_dir / "trend_catalog.csv", encoding="utf-8-sig")
+    selected_catalog = (None if selected_dates_catalog_path is None
+                        else pd.read_csv(selected_dates_catalog_path, encoding="utf-8-sig",
+                                         usecols=["trend_id", "selected_dates"]))
     velocity_manifest = _load_velocity_manifest(artifact_dir)
     events_by_segment = reconstruct_segment_maintenance_events(trend_catalog)
 
@@ -770,18 +789,27 @@ def plot_prediction_pair(dataset_dir, prediction_dir, artifact_dir, output_dir, 
         anchor = pd.Timestamp(row["anchor_date"]).normalize()
         direction, bin_start_m, bin_end_m = row["direction"], float(row["bin_start_m"]), float(row["bin_end_m"])
         current_value = float(row["current_acc_z_max"])
+        # 月の代表にそろえたデータセット(2026-12)では、起点が代表する月から数える。
+        anchor_month = row.get("anchor_month") if "anchor_month" in metadata.columns else None
+        anchor_month = (anchor.replace(day=1) if anchor_month is None or pd.isna(anchor_month)
+                        else pd.Timestamp(anchor_month).normalize().replace(day=1))
 
         cycle = cycle_measurements(trend_catalog, row["dataset_id"], anchor)
         section = cycle.rename(columns={"value": "acc_z_max"})
         history_values, history_masks, history_dates = build_history_window(
-            section, anchor, months=history_length)
+            section, anchor, months=history_length, anchor_month=anchor_month)
         history_dates = pd.to_datetime([date if date else pd.NaT for date in history_dates])
 
         catalog_row = trend_catalog.loc[trend_catalog["trend_id"].astype(str) == trend_id]
         if catalog_row.empty:
             raise ValueError(f"trend_id={trend_id!r} がtrend_catalog.csvに見つかりません。")
         selected_dates = json.loads(catalog_row.iloc[0]["selected_dates"])
-        first_month = anchor.replace(day=1) + pd.DateOffset(months=1)
+        if selected_catalog is not None:
+            aligned_row = selected_catalog.loc[selected_catalog["trend_id"].astype(str) == trend_id]
+            if aligned_row.empty:
+                raise ValueError(f"trend_id={trend_id!r} が selected_dates_catalog_path に見つかりません。")
+            selected_dates = json.loads(aligned_row.iloc[0]["selected_dates"])
+        first_month = anchor_month + pd.DateOffset(months=1)
         forecast_dates = pd.DatetimeIndex([
             pd.Timestamp(date) if date else first_month + pd.DateOffset(months=offset)
             for offset, date in enumerate(selected_dates)
@@ -791,6 +819,23 @@ def plot_prediction_pair(dataset_dir, prediction_dir, artifact_dir, output_dir, 
             trend_catalog, direction, bin_start_m, velocity_manifest=velocity_manifest)
         maintenance_events = events_by_segment.get((direction, bin_start_m, bin_end_m), [])
         maintenance_from = measurement_history["measurement_date"].min()
+        diffusion_background = forgetting_background = measurement_history
+        diffusion_range = forgetting_range = None
+        if record_scope:
+            pad = pd.Timedelta(days=10)
+            valid_history = history_dates[np.asarray(history_masks) > 0]
+            view_start = valid_history.min() if len(valid_history) else anchor
+            view_end = first_month + pd.DateOffset(months=len(selected_dates) - 1) + pd.Timedelta(days=15)
+            forgetting_start = pd.Timestamp(cycle["measurement_date"].min())
+            own = measurement_history.loc[measurement_history["dataset_id"].astype(str) == str(row["dataset_id"])]
+            cutoff = pd.to_datetime(catalog_row.iloc[0].get("cutoff_maintenance_date"), errors="coerce")
+            if pd.notna(cutoff) and (own["measurement_date"] >= cutoff).any():
+                raise ValueError(f"trend_id={trend_id!r}: サイクルの計測に補修日{cutoff.date()}以降のものがあります。")
+            diffusion_background = own.loc[own["measurement_date"].between(view_start, view_end)]
+            forgetting_background = own.loc[own["measurement_date"].between(forgetting_start, view_end)]
+            diffusion_range = (view_start - pad, view_end + pad)
+            forgetting_range = (min(forgetting_start, view_start) - pad, view_end + pad)
+            maintenance_from = None
         folder = f"{direction}_{bin_start_m:.0f}-{bin_end_m:.0f}m_{anchor.date()}"
         if folder in folders_seen and folders_seen[folder] != trend_id:
             raise ValueError(f"フォルダ名{folder!r}がtrend_id={trend_id!r}と{folders_seen[folder]!r}の間で衝突しました。")
@@ -805,22 +850,25 @@ def plot_prediction_pair(dataset_dir, prediction_dir, artifact_dir, output_dir, 
             forecast_dates=forecast_dates, guide_values=guide_values[index], guide_masks=guide_masks[index],
             target_values=target_values[index], target_masks=target_masks[index], samples=samples,
             maintenance_events=maintenance_events, bin_width=bin_width, dpi=dpi,
-            measurement_history=measurement_history, show_target=False, measurement_alpha=1.0,
-            title_suffix=model_label, maintenance_from=maintenance_from,
+            measurement_history=diffusion_background, show_target=False, measurement_alpha=1.0,
+            title_suffix=model_label, maintenance_from=maintenance_from, x_range=diffusion_range,
         )
         forgetting_path = output_dir / folder / f"forgetting{file_suffix}.png"
         plot_forgetting_factor_record(
             forgetting_path, trend_id=trend_id, direction=direction, bin_start_m=bin_start_m, bin_end_m=bin_end_m,
             anchor_date=anchor, current_value=current_value, input_dates=cycle["measurement_date"],
             input_values=cycle["value"].to_numpy(float), forecast_dates=forecast_dates, lambdas=lambdas,
-            maintenance_events=maintenance_events, measurement_history=measurement_history,
-            maintenance_from=maintenance_from, dpi=dpi,
+            maintenance_events=maintenance_events, measurement_history=forgetting_background,
+            maintenance_from=maintenance_from, dpi=dpi, x_range=forgetting_range,
         )
         records.append({
             "trend_id": trend_id, "dataset_id": str(row["dataset_id"]), "folder": folder,
             "direction": direction, "bin_start_m": bin_start_m, "bin_end_m": bin_end_m,
             "anchor_date": str(anchor.date()), "forecast_start": str(forecast_dates[0].date()),
             "num_samples": int(samples.shape[0]), "forgetting_input_points": int(len(cycle)),
+            "background_points": int(len(diffusion_background)),
+            "background_points_segment": int(len(measurement_history)),
+            "x_range": [str(pd.Timestamp(x).date()) for x in diffusion_range] if diffusion_range else None,
             "diffusion_output": str(diffusion_path), "forgetting_output": str(forgetting_path),
         })
     return {"split": split, "model_label": model_label, "lambdas": list(lambdas), "record_count": len(records),

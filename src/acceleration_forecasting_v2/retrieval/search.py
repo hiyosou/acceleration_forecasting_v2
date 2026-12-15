@@ -40,6 +40,9 @@ class SearchConfig:
     # WaveformHistoryIndex専用: 指定すると、ガイド(候補)の将来のうち「候補の補修の月から数えてこの月数を超える月」を
     # 欠測にする(候補の有効な将来月数もこれで数え直す)。問い合わせ側の目標月の上限と規則をそろえるため。
     max_months_after_maintenance: int | None = None
+    # WaveformHistoryIndex専用(2026-12、ケース1): 指定すると順位のスコアを
+    # z(波形コサイン) − history_rmse_weight × z(窓の加速度のRMSE) にする。Noneなら従来(コサインのみ)。
+    history_rmse_weight: float | None = None
 
 
 class GuideIndex:
